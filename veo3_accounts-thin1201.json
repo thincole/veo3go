@@ -1,0 +1,22 @@
+[
+    {
+        "email": "thin1201@gmail.com",
+        "api_key": "ELV-d2133fbb-f427e6c8-22250311",
+        "device_key": "",
+        "hardware_id": "251e088e2a908a46195e3c03ad576f09a52d6f0dc966d9c3b9450a144eed1c09",
+        "cpu_id": "e41040f59d88b8f0f8556f87402e6ee7",
+        "mainboard_uuid": "95:71:30:4e:5e:07",
+        "is_unlimited": true,
+        "max_slots": 5,
+        "active_slots": 2,
+        "videos_today": 49820,
+        "plan": "Tạo 5 video cùng lúc",
+        "status": "Lỗi license: license_error_1008",
+        "exhausted": false,
+        "permanent_exhausted": true,
+        "in_use": false,
+        "cooldown_until": 1793118783.7449608,
+        "last_used_time": 1793118778.7449608,
+        "error_reason": "license_error_1008"
+    }
+]

@@ -132,6 +132,40 @@ class CheckBoxHeader(QHeaderView):
 DEFAULT_HUB_HTTP = "https://11labs.net"
 DEFAULT_WSS = "wss://ws.nhungoc.me/"
 
+# Số slot song song mỗi license do server quyết định qua "veo3_unlimited_threads"
+# (gói Unlimited 5 trả về 5). VEO3_SLOTS ghi đè phía client để đo throughput thật
+# của một phiên WebSocket khi chạy nhiều luồng hơn gói cho phép.
+# Để trống hoặc 0 = tôn trọng số slot server trả về, hành vi giữ nguyên như cũ.
+try:
+    SLOT_OVERRIDE = int(os.environ.get("VEO3_SLOTS", "0") or 0)
+except ValueError:
+    SLOT_OVERRIDE = 0
+
+# Số phiên WebSocket mở song song cho MỖI license. ĐÃ ĐO 19/11/2026: KHÔNG DÙNG ĐƯỢC.
+# Server cho phiên thứ hai verify thành công nhưng đá ngay phiên thứ nhất:
+#   Close(code=4001, reason='Replaced by reconnect')
+# Tức là mỗi license chỉ giữ được ĐÚNG MỘT phiên sống. Giữ cờ này ở 1.
+# Muốn tăng số job song song thì phải thêm license vào pool, không phải thêm phiên.
+try:
+    SESSIONS_PER_LICENSE = max(1, int(os.environ.get("VEO3_SESSIONS", "1") or 1))
+except ValueError:
+    SESSIONS_PER_LICENSE = 1
+
+
+def effective_slots(value, fallback):
+    """Số slot thực dùng cho một tài khoản.
+
+    Có VEO3_SLOTS > 0 thì trả về giá trị đó. Ngược lại trả về số server cấp,
+    và chỉ khi server không trả về gì mới dùng fallback.
+    """
+    if SLOT_OVERRIDE > 0:
+        return SLOT_OVERRIDE
+    try:
+        v = int(value or 0)
+    except (TypeError, ValueError):
+        v = 0
+    return v if v > 0 else fallback
+
 STYLING = """
 QMainWindow {
     background-color: #0F0F1A;
@@ -542,6 +576,31 @@ def classify_veo_error(data):
         if code in blob:
             return label, code
     return None, ""
+
+
+ROUND_ACCEPT_WINDOW_SEC = 35.0   # Server cho nhận prompt mới trong 45s đầu round; chừa 10s dự phòng
+ROUND_SETTLE_DELAY_SEC = 1.5     # Đợi 1.5s sau khi job cuối round trả kết quả + result_ack để server đóng round hẳn
+
+
+def is_round_still_running_error(msg):
+    """Nhận diện lỗi server đang chạy round cũ (quá cửa sổ 45s nhận prompt mới)."""
+    low = str(msg or "").lower()
+    return (
+        "round still running" in low
+        or "wait until the round finishes" in low
+        or ("round start" in low and "accepted only within" in low)
+    )
+
+
+def parse_round_wait_seconds(msg):
+    """Tách gợi ý số giây còn lại của round từ thông báo server (VD: 'about 140s')."""
+    m = re.search(r"about\s+(\d+)\s*s", str(msg or ""), re.IGNORECASE)
+    if m:
+        try:
+            return int(m.group(1))
+        except Exception:
+            pass
+    return 0
 
 def _run_ghep_anh_12s(video_path, image_path, output_path):
     """
@@ -956,8 +1015,147 @@ class AccountWsSession:
         
         # Số slots song song
         is_un = acc.get("is_unlimited", False) or "unlimited" in str(acc.get("plan", "")).lower() or ("5" in str(acc.get("plan", "")))
-        self.max_slots = int(acc.get("max_slots") or acc.get("veo3_unlimited_threads") or (5 if is_un else 1))
+        self.max_slots = effective_slots(
+            acc.get("max_slots") or acc.get("veo3_unlimited_threads"),
+            5 if is_un else 1
+        )
         self.semaphore = asyncio.Semaphore(self.max_slots)
+
+        # Đồng bộ round theo từng phiên WS (server chỉ nhận prompt mới trong 45s đầu round)
+        self.inflight_tasks = set()
+        self.round_started_at = 0.0
+        self.round_locked = False
+        self.round_cooldown_until = 0.0
+        self.round_probing = False
+        self.round_external_strikes = 0
+        self._round_wake = None
+
+    def _notify_round(self):
+        ev = self._round_wake
+        self._round_wake = asyncio.Event()
+        if ev is not None:
+            ev.set()
+
+    def reset_round_state(self):
+        self.inflight_tasks.clear()
+        self.round_started_at = 0.0
+        self.round_locked = False
+        self.round_cooldown_until = 0.0
+        self.round_probing = False
+        self.round_external_strikes = 0
+        self._notify_round()
+
+    async def acquire_round_slot(self, seg_task_id, is_stopped_fn=None, on_wait_cb=None):
+        """Chờ tới khi phiên được phép gửi prompt vào round hiện tại hoặc mở round mới.
+
+        Trả về True nếu đã giữ chỗ trong round (seg_task_id nằm trong inflight_tasks),
+        False nếu tiến trình nhận tín hiệu dừng trong lúc chờ.
+        """
+        while True:
+            if is_stopped_fn and is_stopped_fn():
+                return False
+
+            now = time.monotonic()
+
+            if not self.inflight_tasks:
+                if self.round_probing:
+                    if on_wait_cb:
+                        on_wait_cb("Chờ xác nhận round mới...")
+                    wait_chunk = 1.0
+                elif now < self.round_cooldown_until:
+                    rem = self.round_cooldown_until - now
+                    if on_wait_cb:
+                        on_wait_cb(f"Chờ round mới ({max(1, int(rem + 0.999))}s)...")
+                    wait_chunk = min(1.0, rem)
+                else:
+                    self.inflight_tasks.add(seg_task_id)
+                    self.round_started_at = now
+                    self.round_locked = False
+                    if self.round_external_strikes > 0:
+                        # Sau khi bị từ chối round ngoài, chỉ cho 1 worker dò trước
+                        self.round_probing = True
+                    return True
+            else:
+                elapsed = now - self.round_started_at if self.round_started_at > 0 else 0.0
+                if (
+                    not self.round_probing
+                    and not self.round_locked
+                    and elapsed < ROUND_ACCEPT_WINDOW_SEC
+                    and now >= self.round_cooldown_until
+                ):
+                    self.inflight_tasks.add(seg_task_id)
+                    return True
+
+                if on_wait_cb:
+                    if self.round_probing:
+                        on_wait_cb("Chờ xác nhận round mới...")
+                    else:
+                        on_wait_cb(f"Chờ round hiện tại xong (còn {len(self.inflight_tasks)} job)...")
+                wait_chunk = 1.0
+
+            if self._round_wake is None:
+                self._round_wake = asyncio.Event()
+            ev = self._round_wake
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=max(0.05, wait_chunk))
+            except asyncio.TimeoutError:
+                pass
+
+    def confirm_round_queued(self, seg_task_id):
+        """Xác nhận server đã nhận prompt vào round -> mở khóa cho các slot chờ cùng vào."""
+        if seg_task_id not in self.inflight_tasks:
+            return
+        if self.round_probing or self.round_external_strikes > 0:
+            self.round_probing = False
+            self.round_external_strikes = 0
+            self.round_started_at = time.monotonic()
+            self._notify_round()
+
+    def release_round_slot(self, seg_task_id, settle_delay=ROUND_SETTLE_DELAY_SEC):
+        """Giải phóng chỗ trong round ngay khi server trả kết quả/lỗi (trước bước tải/FFmpeg)."""
+        was_present = seg_task_id in self.inflight_tasks
+        self.inflight_tasks.discard(seg_task_id)
+        if was_present and not self.inflight_tasks:
+            self.round_started_at = 0.0
+            self.round_locked = False
+            self.round_probing = False
+            if settle_delay > 0:
+                self.round_cooldown_until = max(
+                    self.round_cooldown_until,
+                    time.monotonic() + settle_delay
+                )
+            self._notify_round()
+        elif was_present:
+            self._notify_round()
+
+    def report_round_rejected(self, seg_task_id, wait_hint_sec=0):
+        """Xử lý khi server báo 'Round still running'. Trả về (mode, value)."""
+        self.inflight_tasks.discard(seg_task_id)
+        if self.inflight_tasks:
+            # Còn job nội bộ đang chạy trên server -> khóa round, chờ các job đó trả kết quả
+            self.round_locked = True
+            self.round_probing = False
+            self._notify_round()
+            return "wait_local", len(self.inflight_tasks)
+
+        # Không còn job nội bộ -> round từ phiên cũ/bên ngoài hoặc server trễ đóng round
+        self.round_started_at = 0.0
+        self.round_locked = False
+        self.round_probing = False
+        self.round_external_strikes += 1
+        if self.round_external_strikes == 1:
+            wait_sec = 5.0
+        else:
+            if wait_hint_sec and wait_hint_sec > 0:
+                wait_sec = float(min(20, max(10, wait_hint_sec // 7)))
+            else:
+                wait_sec = 15.0
+        self.round_cooldown_until = max(
+            self.round_cooldown_until,
+            time.monotonic() + wait_sec
+        )
+        self._notify_round()
+        return "wait_external", int(wait_sec)
 
     async def ensure_connected(self):
         async with self.lock:
@@ -999,10 +1197,11 @@ class AccountWsSession:
                     self.verified_info = v_data
                     un_threads = int(v_data.get("veo3_unlimited_threads", 0) or 0)
                     if un_threads > 0:
-                        self.max_slots = un_threads
                         self.acc["max_slots"] = un_threads
                         self.acc["is_unlimited"] = True
-                        self.semaphore = asyncio.Semaphore(un_threads)
+                    # VEO3_SLOTS > 0 thì không cho server hạ số slot xuống dưới mức đó
+                    self.max_slots = effective_slots(self.max_slots, self.max_slots)
+                    self.semaphore = asyncio.Semaphore(self.max_slots)
             
             self.is_connected = True
             if self.listen_task and not self.listen_task.done():
@@ -1041,6 +1240,7 @@ class AccountWsSession:
             pass
         finally:
             self.is_connected = False
+            self.reset_round_state()
             for tid, q in list(self.task_events.items()):
                 try:
                     q.put_nowait(("ws_closed", {"error": "Kết nối WebSocket bị ngắt"}))
@@ -1072,6 +1272,7 @@ class AccountWsSession:
         self.ws = None
         self.is_connected = False
         self.listen_task = None
+        self.reset_round_state()
 
     async def close(self):
         if self.listen_task and not self.listen_task.done():
@@ -1085,6 +1286,7 @@ class AccountWsSession:
                 await self.ws.close()
             except BaseException:
                 pass
+        self.reset_round_state()
 
 
 class WorkerThread(QThread):
@@ -1172,11 +1374,33 @@ class WorkerThread(QThread):
                 "mainboard_uuid": client.mainboard_uuid
             }]
 
+        # VEO3_SESSIONS > 1: nhân bản mỗi license thành nhiều "phiên" độc lập.
+        # QUAN TRỌNG: giữ NGUYÊN cpu_id gốc. Server verify license theo cpu_id
+        # (cpu_id lạ -> "License verification failed"), nên mỗi phiên vẫn phải
+        # đăng ký bằng đúng danh tính máy. Chỉ email (khóa phiên trong app) đổi.
+        # Bản sao chỉ sống trong worker thread này; bản gốc trong GUI không bị đổi.
+        if SESSIONS_PER_LICENSE > 1 and self.accounts_pool:
+            expanded = []
+            for acc in self.accounts_pool:
+                base_email = acc.get("email") or "license"
+                for idx in range(SESSIONS_PER_LICENSE):
+                    if idx == 0:
+                        clone = dict(acc)
+                    else:
+                        clone = dict(acc)
+                        clone["email"] = f"{base_email}#s{idx + 1}"
+                        clone["session_clone"] = True
+                    clone["session_index"] = idx + 1
+                    expanded.append(clone)
+            self.accounts_pool = expanded
+
         # Khởi tạo trạng thái slot cho toàn bộ tài khoản trong pool.
         # Số slot thực tế do License Server trả về khi kết nối (ensure_connected).
         for acc in self.accounts_pool:
             acc["is_unlimited"] = True
-            acc["max_slots"] = int(acc.get("max_slots") or acc.get("veo3_unlimited_threads") or 5)
+            acc["max_slots"] = effective_slots(
+                acc.get("max_slots") or acc.get("veo3_unlimited_threads"), 5
+            )
             if not acc.get("plan"):
                 acc["plan"] = "Unlimited 5"
             acc["active_slots"] = 0
@@ -1258,7 +1482,7 @@ class WorkerThread(QThread):
                 if acc.get("permanent_exhausted"):
                     continue
 
-                max_s = int(acc.get("max_slots") or acc.get("veo3_unlimited_threads") or 5)
+                max_s = effective_slots(acc.get("max_slots") or acc.get("veo3_unlimited_threads"), 5)
                 active_slots = int(acc.get("active_slots", 0))
 
                 # Chỉ chờ nếu đang trong thời gian tạm hoãn do lỗi tạm thời (server bận / mất kết nối)
@@ -1285,7 +1509,7 @@ class WorkerThread(QThread):
     def release_account(self, acc, cooldown_seconds=0):
         import time
         now = time.time()
-        max_s = int(acc.get("max_slots") or acc.get("veo3_unlimited_threads") or 5)
+        max_s = effective_slots(acc.get("max_slots") or acc.get("veo3_unlimited_threads"), 5)
 
         acc["active_slots"] = max(0, int(acc.get("active_slots", 1)) - 1)
         acc["in_use"] = (acc["active_slots"] >= max_s)
@@ -1295,11 +1519,14 @@ class WorkerThread(QThread):
         acc["cooldown_until"] = now + cooldown_seconds if cooldown_seconds > 0 else 0
 
     def save_accounts_pool_to_disk(self):
+        # Bản sao phiên (VEO3_SESSIONS > 1) chỉ là đối tượng tạm của worker thread,
+        # không được ghi vào file license thật.
+        persist = [acc for acc in self.accounts_pool if not acc.get("session_clone")]
         with _accounts_file_lock:
             try:
                 temp_filepath = "veo3_accounts.json.tmp"
                 with open(temp_filepath, "w", encoding="utf-8") as f:
-                    json.dump(self.accounts_pool, f, ensure_ascii=False, indent=4)
+                    json.dump(persist, f, ensure_ascii=False, indent=4)
                 if os.path.exists("veo3_accounts.json"):
                     os.remove("veo3_accounts.json")
                 os.rename(temp_filepath, "veo3_accounts.json")
@@ -1330,14 +1557,29 @@ class WorkerThread(QThread):
         # Khởi tạo trạng thái slot cho toàn bộ tài khoản trong pool
         for acc in self.accounts_pool:
             acc["is_unlimited"] = True
-            acc["max_slots"] = int(acc.get("max_slots") or acc.get("veo3_unlimited_threads") or 5)
+            acc["max_slots"] = effective_slots(
+                acc.get("max_slots") or acc.get("veo3_unlimited_threads"), 5
+            )
             acc["active_slots"] = 0
             acc["in_use"] = False
             acc["cooldown_until"] = 0
 
         # Xác định số worker dựa trên tổng slot khả dụng từ pool
         available_accs = [acc for acc in self.accounts_pool if not acc.get("permanent_exhausted")]
-        total_parallel_capacity = sum(int(acc.get("max_slots") or 5) for acc in available_accs)
+        # Không có tài khoản nào dùng được thì dừng NGAY, trước khi rút sản phẩm khỏi hàng chờ.
+        # Trước đây mỗi tác vụ bị lấy ra rồi báo 'failed' về Shopee DB — mất sản phẩm oan
+        # (ghi nhận 18/11: 100 SP bị đốt thành failed chỉ vì license đang bị đánh dấu lỗi).
+        if not available_accs:
+            self.log_signal.emit(
+                "[Hệ thống] ⛔ Không có tài khoản hợp lệ trong Pool — dừng trước khi đốt sản phẩm. "
+                "Vào Quản lý Tài khoản bấm 'Kiểm tra' để xác thực lại license."
+            )
+            self.finished_signal.emit()
+            return
+
+        total_parallel_capacity = sum(
+            effective_slots(acc.get("max_slots"), 5) for acc in available_accs
+        )
         if total_parallel_capacity < 1:
             total_parallel_capacity = 1
 
@@ -1550,7 +1792,7 @@ class WorkerThread(QThread):
                         # Unlimited 5: không cooldown, slot rảnh nhận việc tiếp ngay
                         acc["videos_today"] = acc.get("videos_today", 0) + 1
                         active_rem = max(0, int(acc.get("active_slots", 1)) - 1)
-                        max_s = int(acc.get("max_slots") or 5)
+                        max_s = effective_slots(acc.get("max_slots"), 5)
                         self.log_signal.emit(f"[Hệ thống] [Unlimited 5] Tài khoản {acc['email']} hoàn thành (Tổng phiên: {acc['videos_today']} video). Đang chạy {active_rem}/{max_s} slots.")
                         self.release_account(acc, cooldown_seconds=0)
                         self.reset_busy_failures()
@@ -1702,192 +1944,264 @@ class WorkerThread(QThread):
 
                 seg_num = seg_idx + 1
                 seg_label = f"Segment {seg_num}/{n_segments} (8s)" if n_segments > 1 else f"video ({dur_sec}s)"
-                self.log_signal.emit(f"[{task_id}] 🎬 Bắt đầu tạo {seg_label}...")
+                seg_done = False
+                seg_out_path = os.path.join(temp_dir, f"clip_seg_{seg_idx}.mp4")
+                base_pct = 5 + int((seg_idx / n_segments) * 80)
+                round_retries = 0
+                max_round_retries = 30
 
-                seg_task_id = str(uuid.uuid4())
-                q = asyncio.Queue()
-                session.task_events[seg_task_id] = q
+                while not seg_done and self.is_running and not self.stop_requested:
+                    seg_task_id = str(uuid.uuid4())
+                    last_wait_msg = [""]
+                    logged_wait = [False]
 
-                try:
-                    base_pct = 5 + int((seg_idx / n_segments) * 80)
-                    self.progress_signal.emit(task_id, base_pct, f"Đang gửi {seg_label}...")
+                    def _on_round_wait(msg):
+                        if msg != last_wait_msg[0]:
+                            last_wait_msg[0] = msg
+                            self.progress_signal.emit(task_id, base_pct, msg)
+                            if not logged_wait[0]:
+                                logged_wait[0] = True
+                                self.log_signal.emit(f"[{task_id}] ⏳ {msg}")
 
-                    if task["mode"] == "image_to_video":
-                        payload = {
-                            "event": "submit_image_video_batch",
-                            "data": [
-                                {
-                                    "task_id": seg_task_id,
-                                    "image_base64": s_b64,
-                                    "mime_type": "image/jpeg",
-                                    "prompt": cur_seg_prompt,
-                                    "aspect_ratio": mapped_ar,
-                                    "seed": task.get("seed", 0),
-                                    "upscale_1080p": task.get("upscale_1080p", False),
-                                    "duration_seconds": 8,
-                                    "allow_silent_video": task.get("allow_silent", True)
-                                }
-                            ]
-                        }
-                    else:
-                        data_item = {
-                            "task_id": seg_task_id,
-                            "start_image_base64": s_b64,
-                            "end_image_base64": e_b64,
-                            "mime_type": "image/jpeg",
-                            "prompt": cur_seg_prompt,
-                            "aspect_ratio": mapped_ar,
-                            "seed": task.get("seed", 0),
-                            "upscale_1080p": task.get("upscale_1080p", False),
-                            "duration_seconds": 8,
-                            "allow_silent_video": task.get("allow_silent", True)
-                        }
-                        if task.get("motion_prompt"):
-                            data_item["motion_prompt"] = task["motion_prompt"]
-                        if task.get("camera_prompt"):
-                            data_item["camera_prompt"] = task["camera_prompt"]
-                        payload = {
-                            "event": "submit_start_end_video_batch",
-                            "data": [data_item]
-                        }
+                    acquired = await session.acquire_round_slot(
+                        seg_task_id,
+                        is_stopped_fn=lambda: (not self.is_running) or self.stop_requested,
+                        on_wait_cb=_on_round_wait,
+                    )
+                    if not acquired:
+                        if not self.force_stopped:
+                            await self.release_shopee_task(task, "Dừng hàng chờ khi đang chờ round")
+                            self.task_done_signal.emit(task_id, "", "Đã dừng")
+                        return False
 
-                    await session.send_json(payload)
-                    self.log_signal.emit(f"[{task_id}] Đã gửi {seg_label} lên Server Veo.")
+                    q = asyncio.Queue()
+                    session.task_events[seg_task_id] = q
+                    round_retry_requested = False
 
-                    # Chờ kết quả cho segment này
-                    seg_done = False
-                    seg_out_path = os.path.join(temp_dir, f"clip_seg_{seg_idx}.mp4")
+                    try:
+                        self.log_signal.emit(f"[{task_id}] 🎬 Bắt đầu tạo {seg_label}...")
+                        self.progress_signal.emit(task_id, base_pct, f"Đang gửi {seg_label}...")
 
-                    while self.is_running and not self.stop_requested:
-                        try:
-                            event, data = await asyncio.wait_for(q.get(), timeout=900)
-                        except asyncio.TimeoutError:
-                            self.log_signal.emit(f"[{task_id}] Hết thời gian chờ {seg_label} (15 phút). Trả SP về pending...")
-                            await self.release_shopee_task(task, f"Timeout chờ {seg_label}")
-                            self.task_done_signal.emit(task_id, "", f"Lỗi: Timeout chờ {seg_label}")
-                            return False
+                        if task["mode"] == "image_to_video":
+                            payload = {
+                                "event": "submit_image_video_batch",
+                                "data": [
+                                    {
+                                        "task_id": seg_task_id,
+                                        "image_base64": s_b64,
+                                        "mime_type": "image/jpeg",
+                                        "prompt": cur_seg_prompt,
+                                        "aspect_ratio": mapped_ar,
+                                        "seed": task.get("seed", 0),
+                                        "upscale_1080p": task.get("upscale_1080p", False),
+                                        "duration_seconds": 8,
+                                        "allow_silent_video": task.get("allow_silent", True)
+                                    }
+                                ]
+                            }
+                        else:
+                            data_item = {
+                                "task_id": seg_task_id,
+                                "start_image_base64": s_b64,
+                                "end_image_base64": e_b64,
+                                "mime_type": "image/jpeg",
+                                "prompt": cur_seg_prompt,
+                                "aspect_ratio": mapped_ar,
+                                "seed": task.get("seed", 0),
+                                "upscale_1080p": task.get("upscale_1080p", False),
+                                "duration_seconds": 8,
+                                "allow_silent_video": task.get("allow_silent", True)
+                            }
+                            if task.get("motion_prompt"):
+                                data_item["motion_prompt"] = task["motion_prompt"]
+                            if task.get("camera_prompt"):
+                                data_item["camera_prompt"] = task["camera_prompt"]
+                            payload = {
+                                "event": "submit_start_end_video_batch",
+                                "data": [data_item]
+                            }
 
-                        if event == "ws_closed":
-                            raise Exception(data.get("error", "Kết nối WebSocket bị ngắt"))
+                        await session.send_json(payload)
+                        self.log_signal.emit(f"[{task_id}] Đã gửi {seg_label} lên Server Veo.")
 
-                        if event in ("video_queued", "queued"):
-                            pos = data.get("queue_position", 1)
-                            self.progress_signal.emit(task_id, base_pct + 2, f"Hàng chờ {seg_label}: #{pos}")
-                            self.log_signal.emit(f"[{task_id}] Vị trí hàng chờ {seg_label}: #{pos}")
-                        elif event in ("video_processing", "progress", "job_processing"):
-                            progress_val = data.get("progress", 0)
-                            seg_pct = base_pct + int((progress_val / 100.0) * (70 / n_segments))
-                            self.progress_signal.emit(task_id, min(90, seg_pct), f"Tạo {seg_label} ({progress_val}%)")
-                        elif event == "video_retry":
-                            self.progress_signal.emit(task_id, base_pct + 4, f"Server thử lại {seg_label}...")
-                            self.log_signal.emit(f"[{task_id}] Server gửi sự kiện video_retry cho {seg_label}...")
-                        elif event == "video_upscaling":
-                            self.progress_signal.emit(task_id, base_pct + 8, f"Upscale 1080p {seg_label}...")
-                            self.log_signal.emit(f"[{task_id}] Đang nâng cấp lên 1080p cho {seg_label}...")
-                        elif event in ("video_result", "job_result"):
-                            self.progress_signal.emit(task_id, min(92, base_pct + int(80 / n_segments)), f"Tải kết quả {seg_label}...")
-                            self.log_signal.emit(f"[{task_id}] Nhận kết quả từ server: {event} ({seg_label})")
-
+                        # Chờ kết quả cho segment này
+                        while self.is_running and not self.stop_requested:
                             try:
-                                await session.send_json({"event": "result_ack", "data": {"task_id": seg_task_id}})
-                            except Exception:
-                                pass
+                                event, data = await asyncio.wait_for(q.get(), timeout=900)
+                            except asyncio.TimeoutError:
+                                session.release_round_slot(seg_task_id, settle_delay=0.5)
+                                self.log_signal.emit(f"[{task_id}] Hết thời gian chờ {seg_label} (15 phút). Trả SP về pending...")
+                                await self.release_shopee_task(task, f"Timeout chờ {seg_label}")
+                                self.task_done_signal.emit(task_id, "", f"Lỗi: Timeout chờ {seg_label}")
+                                return False
 
-                            encoded_video = data.get("encoded_video") or data.get("inline_mp4")
-                            video_url = None
+                            if event == "ws_closed":
+                                session.release_round_slot(seg_task_id, settle_delay=0.0)
+                                raise Exception(data.get("error", "Kết nối WebSocket bị ngắt"))
 
-                            if not encoded_video:
-                                res_raw = data.get("result")
-                                if isinstance(res_raw, dict):
-                                    encoded_video = res_raw.get("encoded_video") or res_raw.get("inline_mp4")
-                                    video_url = res_raw.get("download_url") or res_raw.get("url") or res_raw.get("video_url")
-                                    if not video_url and res_raw.get("urls"):
-                                        video_url = res_raw["urls"][0]
-                                elif isinstance(res_raw, list) and len(res_raw) > 0:
-                                    first_res = res_raw[0]
-                                    if isinstance(first_res, dict):
-                                        encoded_video = first_res.get("encoded_video") or first_res.get("inline_mp4")
-                                        video_url = first_res.get("download_url") or first_res.get("url") or first_res.get("video_url")
-                                        if not video_url and first_res.get("urls"):
-                                            video_url = first_res["urls"][0]
-                                    elif isinstance(first_res, str):
-                                        video_url = first_res
+                            if event in ("video_queued", "queued"):
+                                session.confirm_round_queued(seg_task_id)
+                                pos = data.get("queue_position", 1)
+                                self.progress_signal.emit(task_id, base_pct + 2, f"Hàng chờ {seg_label}: #{pos}")
+                                self.log_signal.emit(f"[{task_id}] Vị trí hàng chờ {seg_label}: #{pos}")
+                            elif event in ("video_processing", "progress", "job_processing"):
+                                session.confirm_round_queued(seg_task_id)
+                                progress_val = data.get("progress", 0)
+                                seg_pct = base_pct + int((progress_val / 100.0) * (70 / n_segments))
+                                self.progress_signal.emit(task_id, min(90, seg_pct), f"Tạo {seg_label} ({progress_val}%)")
+                            elif event == "video_retry":
+                                session.confirm_round_queued(seg_task_id)
+                                self.progress_signal.emit(task_id, base_pct + 4, f"Server thử lại {seg_label}...")
+                                self.log_signal.emit(f"[{task_id}] Server gửi sự kiện video_retry cho {seg_label}...")
+                            elif event == "video_upscaling":
+                                session.confirm_round_queued(seg_task_id)
+                                self.progress_signal.emit(task_id, base_pct + 8, f"Upscale 1080p {seg_label}...")
+                                self.log_signal.emit(f"[{task_id}] Đang nâng cấp lên 1080p cho {seg_label}...")
+                            elif event in ("video_result", "job_result"):
+                                self.log_signal.emit(f"[{task_id}] Nhận kết quả từ server: {event} ({seg_label})")
 
-                                if not video_url and not encoded_video:
-                                    video_url = data.get("download_url") or data.get("url") or data.get("video_url")
-                                    if not video_url and data.get("urls"):
-                                        video_url = data["urls"][0]
-
-                            if encoded_video:
                                 try:
-                                    import base64
-                                    video_bytes = base64.b64decode(encoded_video)
-                                    with open(seg_out_path, "wb") as out_file:
-                                        out_file.write(video_bytes)
-                                except Exception as e:
-                                    await self.report_shopee_status(task, f"Lỗi giải mã base64: {e}", "")
-                                    self.task_done_signal.emit(task_id, "", f"Lỗi giải mã base64: {e}")
+                                    await session.send_json({"event": "result_ack", "data": {"task_id": seg_task_id}})
+                                except Exception:
+                                    pass
+
+                                encoded_video = data.get("encoded_video") or data.get("inline_mp4")
+                                video_url = None
+
+                                if not encoded_video:
+                                    res_raw = data.get("result")
+                                    if isinstance(res_raw, dict):
+                                        encoded_video = res_raw.get("encoded_video") or res_raw.get("inline_mp4")
+                                        video_url = res_raw.get("download_url") or res_raw.get("url") or res_raw.get("video_url")
+                                        if not video_url and res_raw.get("urls"):
+                                            video_url = res_raw["urls"][0]
+                                    elif isinstance(res_raw, list) and len(res_raw) > 0:
+                                        first_res = res_raw[0]
+                                        if isinstance(first_res, dict):
+                                            encoded_video = first_res.get("encoded_video") or first_res.get("inline_mp4")
+                                            video_url = first_res.get("download_url") or first_res.get("url") or first_res.get("video_url")
+                                            if not video_url and first_res.get("urls"):
+                                                video_url = first_res["urls"][0]
+                                        elif isinstance(first_res, str):
+                                            video_url = first_res
+
+                                    if not video_url and not encoded_video:
+                                        video_url = data.get("download_url") or data.get("url") or data.get("video_url")
+                                        if not video_url and data.get("urls"):
+                                            video_url = data["urls"][0]
+
+                                if encoded_video or video_url:
+                                    # Job đã xong phía server -> nhả chỗ round ngay trước khi tải & ghép FFmpeg
+                                    session.release_round_slot(seg_task_id, settle_delay=ROUND_SETTLE_DELAY_SEC)
+                                    self.progress_signal.emit(task_id, min(92, base_pct + int(80 / n_segments)), f"Tải kết quả {seg_label}...")
+
+                                if encoded_video:
+                                    try:
+                                        import base64
+                                        video_bytes = base64.b64decode(encoded_video)
+                                        with open(seg_out_path, "wb") as out_file:
+                                            out_file.write(video_bytes)
+                                    except Exception as e:
+                                        await self.report_shopee_status(task, f"Lỗi giải mã base64: {e}", "")
+                                        self.task_done_signal.emit(task_id, "", f"Lỗi giải mã base64: {e}")
+                                        return False
+                                elif video_url:
+                                    self.log_signal.emit(f"[{task_id}] Đang tải {seg_label} từ: {video_url[:60]}...")
+                                    try:
+                                        await asyncio.to_thread(self.download_file, video_url, seg_out_path)
+                                    except Exception as e:
+                                        await self.report_shopee_status(task, f"Lỗi tải video {seg_label}: {e}", "")
+                                        self.task_done_signal.emit(task_id, "", f"Lỗi tải video: {e}")
+                                        return False
+                                else:
+                                    raw_err = data.get("error") or data.get("code") or data.get("message") or ""
+                                    if is_round_still_running_error(raw_err):
+                                        round_retries += 1
+                                        mode_w, info_w = session.report_round_rejected(
+                                            seg_task_id,
+                                            parse_round_wait_seconds(raw_err)
+                                        )
+                                        if round_retries <= max_round_retries:
+                                            if mode_w == "wait_local":
+                                                wait_txt = f"Round đang chạy (còn {info_w} job) — chờ gửi lại ({round_retries}/{max_round_retries})"
+                                            else:
+                                                wait_txt = f"Round server chưa xong — chờ {info_w}s gửi lại ({round_retries}/{max_round_retries})"
+                                            self.progress_signal.emit(task_id, base_pct, wait_txt)
+                                            self.log_signal.emit(f"[{task_id}] ⏳ {wait_txt}")
+                                            round_retry_requested = True
+                                            break
+
+                                    session.release_round_slot(seg_task_id, settle_delay=0.5)
+                                    if any(x in str(raw_err).lower() for x in ["limit", "daily", "exceeded", "quota", "session prompt cap", "cap", "exhausted", "rpc_8", "flow_upload"]):
+                                        raise DailyLimitExceeded()
+
+                                    res_lbl, code = classify_veo_error(data)
+                                    if res_lbl:
+                                        self.log_signal.emit(f"[{task_id}] ⛔ Veo từ chối tạo {seg_label}: {code} → {res_lbl}.")
+                                        await self.report_shopee_status(task, res_lbl, "")
+                                    else:
+                                        err_detail = raw_err or f"Không tìm thấy dữ liệu video cho {seg_label}"
+                                        self.log_signal.emit(f"[{task_id}] Máy chủ Veo sự cố {seg_label}: {err_detail}.")
+                                        await self.release_shopee_task(task, str(err_detail))
+                                        res_lbl = f"Lỗi server: {err_detail}"
+
+                                    self.task_done_signal.emit(task_id, "", res_lbl)
                                     return False
-                            elif video_url:
-                                self.log_signal.emit(f"[{task_id}] Đang tải {seg_label} từ: {video_url[:60]}...")
-                                try:
-                                    await asyncio.to_thread(self.download_file, video_url, seg_out_path)
-                                except Exception as e:
-                                    await self.report_shopee_status(task, f"Lỗi tải video {seg_label}: {e}", "")
-                                    self.task_done_signal.emit(task_id, "", f"Lỗi tải video: {e}")
+
+                                if os.path.exists(seg_out_path) and os.path.getsize(seg_out_path) > 10240:
+                                    clip_paths.append(seg_out_path)
+                                    size_kb = os.path.getsize(seg_out_path) // 1024
+                                    self.log_signal.emit(f"[{task_id}] ✅ Đã hoàn tất {seg_label} ({size_kb} KB).")
+                                    seg_done = True
+                                    break
+                                else:
+                                    self.log_signal.emit(f"[{task_id}] ❌ {seg_label}: File tải về bị rỗng hoặc lỗi")
+                                    await self.release_shopee_task(task, f"File {seg_label} rỗng")
+                                    self.task_done_signal.emit(task_id, "", f"Lỗi: File {seg_label} rỗng")
                                     return False
-                            else:
-                                raw_err = data.get("error") or data.get("code") or data.get("message") or ""
-                                if any(x in str(raw_err).lower() for x in ["limit", "daily", "exceeded", "quota", "session prompt cap", "cap", "exhausted", "rpc_8", "flow_upload"]):
+
+                            elif event in ("error", "job_error"):
+                                err_msg = data.get("message") or data.get("detail") or data.get("reason") or data.get("error") or "Lỗi server không xác định"
+                                if is_round_still_running_error(err_msg):
+                                    round_retries += 1
+                                    mode_w, info_w = session.report_round_rejected(
+                                        seg_task_id,
+                                        parse_round_wait_seconds(err_msg)
+                                    )
+                                    if round_retries <= max_round_retries:
+                                        if mode_w == "wait_local":
+                                            wait_txt = f"Round đang chạy (còn {info_w} job) — chờ gửi lại ({round_retries}/{max_round_retries})"
+                                        else:
+                                            wait_txt = f"Round server chưa xong — chờ {info_w}s gửi lại ({round_retries}/{max_round_retries})"
+                                        self.progress_signal.emit(task_id, base_pct, wait_txt)
+                                        self.log_signal.emit(f"[{task_id}] ⏳ {wait_txt}")
+                                        round_retry_requested = True
+                                        break
+
+                                session.release_round_slot(seg_task_id, settle_delay=0.5)
+                                if any(x in str(err_msg).lower() for x in ["limit", "daily", "exceeded", "quota", "session prompt cap", "cap", "exhausted", "rpc_8", "flow_upload"]):
                                     raise DailyLimitExceeded()
 
-                                res_lbl, code = classify_veo_error(data)
-                                if res_lbl:
-                                    self.log_signal.emit(f"[{task_id}] ⛔ Veo từ chối tạo {seg_label}: {code} → {res_lbl}.")
-                                    await self.report_shopee_status(task, res_lbl, "")
+                                res_label, code = classify_veo_error(data)
+                                if res_label:
+                                    self.log_signal.emit(f"[{task_id}] ⛔ Veo từ chối tạo {seg_label}: {code} → {res_label}.")
+                                    await self.report_shopee_status(task, res_label, "")
                                 else:
-                                    err_detail = raw_err or f"Không tìm thấy dữ liệu video cho {seg_label}"
-                                    self.log_signal.emit(f"[{task_id}] Máy chủ Veo sự cố {seg_label}: {err_detail}.")
-                                    await self.release_shopee_task(task, str(err_detail))
-                                    res_lbl = f"Lỗi server: {err_detail}"
+                                    self.log_signal.emit(f"[{task_id}] Máy chủ Veo báo lỗi ({err_msg}). Trả sản phẩm về pending...")
+                                    await self.release_shopee_task(task, str(err_msg))
+                                    res_label = f"Lỗi server: {err_msg}"
 
-                                self.task_done_signal.emit(task_id, "", res_lbl)
+                                self.task_done_signal.emit(task_id, "", res_label)
                                 return False
 
-                            if os.path.exists(seg_out_path) and os.path.getsize(seg_out_path) > 10240:
-                                clip_paths.append(seg_out_path)
-                                size_kb = os.path.getsize(seg_out_path) // 1024
-                                self.log_signal.emit(f"[{task_id}] ✅ Đã hoàn tất {seg_label} ({size_kb} KB).")
-                                seg_done = True
-                                break
-                            else:
-                                self.log_signal.emit(f"[{task_id}] ❌ {seg_label}: File tải về bị rỗng hoặc lỗi")
-                                await self.release_shopee_task(task, f"File {seg_label} rỗng")
-                                self.task_done_signal.emit(task_id, "", f"Lỗi: File {seg_label} rỗng")
-                                return False
+                    finally:
+                        session.task_events.pop(seg_task_id, None)
+                        session.release_round_slot(seg_task_id, settle_delay=0.5)
 
-                        elif event in ("error", "job_error"):
-                            err_msg = data.get("message") or data.get("detail") or data.get("reason") or data.get("error") or "Lỗi server không xác định"
-                            if any(x in str(err_msg).lower() for x in ["limit", "daily", "exceeded", "quota", "session prompt cap", "cap", "exhausted", "rpc_8", "flow_upload"]):
-                                raise DailyLimitExceeded()
-
-                            res_label, code = classify_veo_error(data)
-                            if res_label:
-                                self.log_signal.emit(f"[{task_id}] ⛔ Veo từ chối tạo {seg_label}: {code} → {res_label}.")
-                                await self.report_shopee_status(task, res_label, "")
-                            else:
-                                self.log_signal.emit(f"[{task_id}] Máy chủ Veo báo lỗi ({err_msg}). Trả sản phẩm về pending...")
-                                await self.release_shopee_task(task, str(err_msg))
-                                res_label = f"Lỗi server: {err_msg}"
-
-                            self.task_done_signal.emit(task_id, "", res_label)
-                            return False
-
-                finally:
-                    session.task_events.pop(seg_task_id, None)
-
-                if not seg_done:
-                    return False
+                    if round_retry_requested:
+                        continue
+                    if not seg_done:
+                        return False
 
             # 4. Kiểm tra hoàn tất tất cả phân đoạn
             if len(clip_paths) != n_segments:
@@ -2032,7 +2346,7 @@ class AccountVerifyWorker(QThread):
                     
                     is_un = (unlimited_threads > 0) or ("unlimited" in plan) or bool(unlimited_paid) or (buy_package == 1) or bool(expiry_veo3 and not is_expired)
                     acc["is_unlimited"] = is_un
-                    acc["max_slots"] = unlimited_threads if unlimited_threads > 0 else (5 if is_un else 1)
+                    acc["max_slots"] = effective_slots(unlimited_threads, 5 if is_un else 1)
                     if is_un:
                         acc["plan"] = "Tạo 5 video cùng lúc"
                         acc["status"] = "Sẵn sàng (999 tỷ video)"
@@ -2300,7 +2614,7 @@ class AccountManagerDialog(QDialog):
 
         for row, acc in enumerate(self.accounts):
             is_un = acc.get("is_unlimited", False) or "unlimited" in str(acc.get("plan", "")).lower() or int(acc.get("veo3_unlimited_threads", 0) or 0) > 0
-            slots = int(acc.get("max_slots") or acc.get("veo3_unlimited_threads") or (5 if is_un else 1))
+            slots = effective_slots(acc.get("max_slots") or acc.get("veo3_unlimited_threads"), 5 if is_un else 1)
             if is_un:
                 unlimited_count += 1
             if not acc.get("permanent_exhausted"):
@@ -5233,12 +5547,14 @@ class VeoLiteApp(QMainWindow):
             is_un = acc.get("is_unlimited", False) or "unlimited" in str(acc.get("plan", "")).lower() or int(acc.get("veo3_unlimited_threads", 0) or 0) > 0
             if is_un:
                 acc["is_unlimited"] = True
-                acc["max_slots"] = int(acc.get("max_slots") or acc.get("veo3_unlimited_threads") or 5)
+                acc["max_slots"] = effective_slots(
+                    acc.get("max_slots") or acc.get("veo3_unlimited_threads"), 5
+                )
                 if not acc.get("plan"):
                     acc["plan"] = "Unlimited 5"
             else:
                 acc["is_unlimited"] = False
-                acc["max_slots"] = int(acc.get("max_slots") or 1)
+                acc["max_slots"] = effective_slots(acc.get("max_slots"), 1)
             acc["active_slots"] = 0
             acc["in_use"] = False
 
@@ -5250,7 +5566,7 @@ class VeoLiteApp(QMainWindow):
         total_slots = 0
         for acc in self.accounts_pool:
             is_un = acc.get("is_unlimited", False) or "unlimited" in str(acc.get("plan", "")).lower() or int(acc.get("veo3_unlimited_threads", 0) or 0) > 0 or ("5" in str(acc.get("plan", "")))
-            slots = int(acc.get("max_slots") or acc.get("veo3_unlimited_threads") or (5 if is_un else 1))
+            slots = effective_slots(acc.get("max_slots") or acc.get("veo3_unlimited_threads"), 5 if is_un else 1)
             if is_un:
                 unlimited_count += 1
             if not acc.get("permanent_exhausted"):
@@ -5264,7 +5580,10 @@ class VeoLiteApp(QMainWindow):
     def set_max_threads_from_pool(self):
         # Tính tổng số luồng song song từ pool (Unlimited 5 có 5 slots/acc, acc thường 1 slot/acc)
         available_accs = [acc for acc in self.accounts_pool if not acc.get("permanent_exhausted")]
-        total_threads = sum(int(acc.get("max_slots") or (5 if acc.get("is_unlimited") else 1)) for acc in available_accs)
+        total_threads = sum(
+            effective_slots(acc.get("max_slots"), 5 if acc.get("is_unlimited") else 1)
+            for acc in available_accs
+        )
         if total_threads < 1:
             total_threads = 1
         val = min(100, max(1, total_threads))
